@@ -167,12 +167,16 @@ jobs:
           # Run the patched file_tail_iterator straight out of the built wheel: a line far longer
           # than the cap must arrive intact, in pieces, none of them over the cap.
           import asyncio, ast, glob, logging, os, tempfile, zipfile
+          from typing import AsyncIterator, List, Optional
 
           wheel = sorted(glob.glob("dist/ray-*+*.whl"))[0]
           src = zipfile.ZipFile(wheel).read("ray/dashboard/modules/job/utils.py").decode()
           tree = ast.parse(src)
           fn = next(n for n in tree.body if getattr(n, "name", "") == "file_tail_iterator")
-          ns = {"asyncio": asyncio, "os": os, "logger": logging.getLogger("t")}
+          # The names the function's own annotations need: on Python 3.12 they are evaluated when
+          # the def runs, so they must be in the namespace even though nothing calls them.
+          ns = {"asyncio": asyncio, "os": os, "logger": logging.getLogger("t"),
+                "AsyncIterator": AsyncIterator, "List": List, "Optional": Optional}
           for node in tree.body:
               if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) \
                  and node.targets[0].id.startswith("MAX_"):
