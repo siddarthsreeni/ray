@@ -7,6 +7,12 @@ name: Build patched Ray wheel
 #
 # It does NOT build Ray from source: that needs Bazel and hours of C++ compilation. It takes the
 # official wheel from PyPI and replaces one .py file, then proves that exactly one file changed.
+#
+# The name stays "ray" and the version stays 2.54.0 with a local label. Isolation comes from the
+# repository it is published to, not from the version: a local version sorts above the plain release
+# and `==2.54.0` matches it, so publishing into a shared index would change what others resolve.
+# Publish it to a repository only the consuming builds use. Raising the version instead (9999.0.0)
+# is worse, because anything unpinned or using a range would then prefer it.
 
 on:
   workflow_dispatch:
@@ -50,10 +56,11 @@ jobs:
           import json, os, urllib.request, pathlib
           version, pytag = os.environ["VERSION"], os.environ["PYTAG"]
           meta = json.load(urllib.request.urlopen(f"https://pypi.org/pypi/ray/{version}/json"))
+          # x86_64 only: that is what the target nodes run.
           wanted = [u for u in meta["urls"]
                     if pytag in u["filename"] and "manylinux" in u["filename"]
-                    and ("x86_64" in u["filename"] or "aarch64" in u["filename"])]
-          assert wanted, f"no manylinux {pytag} wheels for ray {version}"
+                    and "x86_64" in u["filename"]]
+          assert len(wanted) == 1, f"expected one manylinux {pytag} x86_64 wheel, got {len(wanted)}"
           for u in wanted:
               dest = pathlib.Path("dist") / u["filename"]
               urllib.request.urlretrieve(u["url"], dest)
