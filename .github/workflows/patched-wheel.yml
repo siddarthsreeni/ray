@@ -1,0 +1,238 @@
+name: Build patched Ray wheel
+
+# Produces a Ray wheel carrying only the job-log chunking fix of
+# python/ray/dashboard/modules/job/utils.py, as a PEP 440 local version
+# (for example 2.54.0+longlinefix1), so it can be consumed from a private index
+# before the fix is released upstream.
+#
+# It does NOT build Ray from source: that needs Bazel and hours of C++ compilation. It takes the
+# official wheel from PyPI and replaces one .py file, then proves that exactly one file changed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ray_version:
+        description: Ray version to patch
+        required: true
+        default: "2.54.0"
+      local_label:
+        description: PEP 440 local version label appended to the version
+        required: true
+        default: "longlinefix1"
+      python_tag:
+        description: CPython tag
+        required: true
+        default: "cp312"
+      publish_release:
+        description: Attach the wheels to a GitHub release
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write          # only to create the release that carries the wheels
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch the official wheels
+        env:
+          VERSION: ${{ inputs.ray_version }}
+          PYTAG: ${{ inputs.python_tag }}
+        run: |
+          mkdir -p dist
+          python - <<'PY'
+          import json, os, urllib.request, pathlib
+          version, pytag = os.environ["VERSION"], os.environ["PYTAG"]
+          meta = json.load(urllib.request.urlopen(f"https://pypi.org/pypi/ray/{version}/json"))
+          wanted = [u for u in meta["urls"]
+                    if pytag in u["filename"] and "manylinux" in u["filename"]
+                    and ("x86_64" in u["filename"] or "aarch64" in u["filename"])]
+          assert wanted, f"no manylinux {pytag} wheels for ray {version}"
+          for u in wanted:
+              dest = pathlib.Path("dist") / u["filename"]
+              urllib.request.urlretrieve(u["url"], dest)
+              print(f"{u['filename']}  {dest.stat().st_size:,} bytes  sha256={u['digests']['sha256']}")
+              assert dest.stat().st_size == u["size"], "download size mismatch"
+          PY
+
+      - name: Apply the patch and repack
+        env:
+          VERSION: ${{ inputs.ray_version }}
+          LABEL: ${{ inputs.local_label }}
+        run: |
+          python - <<'PY'
+          import base64, csv, hashlib, io, os, pathlib, zipfile
+
+          BASE, LABEL = os.environ["VERSION"], os.environ["LABEL"]
+          NEW = f"{BASE}+{LABEL}"
+          TARGET = "ray/dashboard/modules/job/utils.py"
+          OLD_LINE = "            curr_line = f.readline()\n"
+          NEW_LINE = "            curr_line = f.readline(MAX_LINE_CHAR_LENGTH)\n"
+          OLD_CONST = "MAX_CHUNK_CHAR_LENGTH = 20000\n"
+          NEW_CONST = (
+              OLD_CONST
+              + "# Cap on how much of a single line is read at once, so that one very long line cannot\n"
+              + "# become a WebSocket message larger than the clients' 4 MiB default max_msg_size.\n"
+              + "MAX_LINE_CHAR_LENGTH = 1024 * 1024\n"
+          )
+
+          def digest(data):
+              return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+
+          for src in sorted(pathlib.Path("dist").glob(f"ray-{BASE}-*.whl")):
+              out = src.with_name(src.name.replace(f"ray-{BASE}-", f"ray-{NEW}-"))
+              with zipfile.ZipFile(src) as zin:
+                  text = zin.read(TARGET).decode()
+                  assert text.count(OLD_LINE) == 1, f"{src.name}: found {text.count(OLD_LINE)} of the target line"
+                  assert text.count(OLD_CONST) == 1, f"{src.name}: constant block not found"
+                  patched = text.replace(OLD_CONST, NEW_CONST, 1).replace(OLD_LINE, NEW_LINE, 1)
+                  old_info, new_info = f"ray-{BASE}.dist-info", f"ray-{NEW}.dist-info"
+                  records = []
+                  with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+                      for item in zin.infolist():
+                          if item.filename.endswith("RECORD"):
+                              continue                      # rebuilt below
+                          data = zin.read(item.filename)
+                          name = item.filename
+                          if name == TARGET:
+                              data = patched.encode()
+                          if name == f"{old_info}/METADATA":
+                              meta = data.decode()
+                              assert f"\nVersion: {BASE}\n" in meta
+                              data = meta.replace(f"\nVersion: {BASE}\n", f"\nVersion: {NEW}\n", 1).encode()
+                          if name.startswith(old_info + "/"):
+                              name = new_info + name[len(old_info):]
+                          info = zipfile.ZipInfo(name, date_time=item.date_time)
+                          # Keep compression and mode bits: the wheel ships executables (raylet,
+                          # gcs_server, redis-server) that stop working without the x bit.
+                          info.compress_type = item.compress_type
+                          info.external_attr = item.external_attr
+                          info.create_system = item.create_system
+                          zout.writestr(info, data)
+                          if not name.endswith("/"):
+                              records.append((name, digest(data), len(data)))
+                      records.append((f"{new_info}/RECORD", "", ""))
+                      buf = io.StringIO()
+                      csv.writer(buf, lineterminator="\n").writerows(records)
+                      zout.writestr(f"{new_info}/RECORD", buf.getvalue())
+              print(f"wrote {out.name} ({out.stat().st_size:,} bytes)")
+          PY
+
+      - name: Verify exactly one file changed
+        env:
+          VERSION: ${{ inputs.ray_version }}
+          LABEL: ${{ inputs.local_label }}
+        run: |
+          python - <<'PY'
+          import base64, csv, hashlib, io, os, pathlib, zipfile
+
+          BASE, NEW = os.environ["VERSION"], f"{os.environ['VERSION']}+{os.environ['LABEL']}"
+          TARGET = "ray/dashboard/modules/job/utils.py"
+
+          def digest(data):
+              return "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+
+          for src in sorted(pathlib.Path("dist").glob(f"ray-{BASE}-*.whl")):
+              out = src.with_name(src.name.replace(f"ray-{BASE}-", f"ray-{NEW}-"))
+              a, b = zipfile.ZipFile(src), zipfile.ZipFile(out)
+              ai = {i.filename: i for i in a.infolist() if ".dist-info/" not in i.filename}
+              bi = {i.filename: i for i in b.infolist() if ".dist-info/" not in i.filename}
+              assert set(ai) == set(bi), f"{out.name}: file list changed"
+              changed = [n for n in ai if a.read(n) != b.read(n)]
+              assert changed == [TARGET], f"{out.name}: changed files are {changed}"
+              modes = [n for n in ai if ai[n].external_attr != bi[n].external_attr]
+              assert not modes, f"{out.name}: mode bits changed on {modes[:3]}"
+              exe = sum(1 for n in bi if (bi[n].external_attr >> 16) & 0o111)
+              patched = b.read(TARGET).decode()
+              assert "readline(MAX_LINE_CHAR_LENGTH)" in patched
+              assert "MAX_LINE_CHAR_LENGTH = 1024 * 1024" in patched
+              meta = b.read(f"ray-{NEW}.dist-info/METADATA").decode()
+              assert f"Version: {NEW}" in meta, "METADATA version not updated"
+              rec = b.read(f"ray-{NEW}.dist-info/RECORD").decode()
+              bad = [r[0] for r in csv.reader(io.StringIO(rec))
+                     if r and r[0] and not r[0].endswith("RECORD") and digest(b.read(r[0])) != r[1]]
+              assert not bad, f"{out.name}: RECORD hash mismatch for {bad[:3]}"
+              print(f"{out.name}: one file changed ({TARGET}), {exe} executables intact, RECORD correct")
+          PY
+
+      - name: Behaviour check on the patched wheel
+        run: |
+          python - <<'PY'
+          # Run the patched file_tail_iterator straight out of the built wheel: a line far longer
+          # than the cap must arrive intact, in pieces, none of them over the cap.
+          import asyncio, ast, glob, logging, os, tempfile, zipfile
+
+          wheel = sorted(glob.glob("dist/ray-*+*.whl"))[0]
+          src = zipfile.ZipFile(wheel).read("ray/dashboard/modules/job/utils.py").decode()
+          tree = ast.parse(src)
+          fn = next(n for n in tree.body if getattr(n, "name", "") == "file_tail_iterator")
+          ns = {"asyncio": asyncio, "os": os, "logger": logging.getLogger("t")}
+          for node in tree.body:
+              if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) \
+                 and node.targets[0].id.startswith("MAX_"):
+                  exec(compile(ast.Module(body=[node], type_ignores=[]), "<c>", "exec"), ns)
+          exec(compile(ast.Module(body=[fn], type_ignores=[]), "<utils>", "exec"), ns)
+          tail, cap = ns["file_tail_iterator"], ns["MAX_LINE_CHAR_LENGTH"]
+
+          async def main():
+              path = os.path.join(tempfile.mkdtemp(), "job.log")
+              open(path, "w").close()
+              it = tail(path)
+              assert await it.__anext__() is None
+              n = 5 * cap + 1234
+              with open(path, "w") as f:
+                  f.write("x" * n + "\n")
+                  f.flush()
+              got, pieces = "", 0
+              while len(got) < n + 1:
+                  batch = await it.__anext__()
+                  assert batch is not None
+                  for piece in batch:
+                      assert len(piece) <= cap, f"piece of {len(piece)} over the {cap} cap"
+                      got += piece
+                      pieces += 1
+              assert got == "x" * n + "\n", "the line did not arrive intact"
+              print(f"{os.path.basename(wheel)}: {n:,} chars in {pieces} pieces, cap {cap:,}, intact")
+
+          asyncio.run(main())
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patched-wheels
+          path: dist/ray-*+*.whl
+          if-no-files-found: error
+
+      - name: Publish a release with the wheels
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ inputs.ray_version }}+${{ inputs.local_label }}
+          VERSION: ${{ inputs.ray_version }}
+          LABEL: ${{ inputs.local_label }}
+        run: |
+          cat > notes.md <<EOF
+          Ray $VERSION with one change: \`python/ray/dashboard/modules/job/utils.py\` reads a job log
+          line in bounded chunks (\`MAX_LINE_CHAR_LENGTH = 1024 * 1024\`), so a single line of 4 MiB or
+          more cannot become one oversized WebSocket message and silently end the log stream, leaving
+          \`ray job submit\` to exit 0 with the job still running.
+
+          Upstream: ray-project/ray#69145 (issue), ray-project/ray#69146 (pull request).
+
+          These wheels are the official PyPI wheels for $VERSION with that one file replaced. The
+          workflow asserts that exactly one file differs from the official wheel, that no mode bits
+          change, and that RECORD is consistent. Nothing is built from source.
+
+          Install: \`pip install ray[default,data]==$VERSION+$LABEL\`
+          EOF
+          gh release create "$TAG" dist/ray-*+*.whl \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Ray $VERSION + job log chunking fix" \
+            --notes-file notes.md \
+            --latest=false
